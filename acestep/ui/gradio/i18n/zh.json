@@ -44,6 +44,8 @@
     "device_info": "处理设备(建议自动检测)。",
     "lm_model_path_label": "5Hz LM 模型路径",
     "lm_model_path_info": "选择5Hz LM模型检查点(从检查点自动扫描)。",
+    "lm_device_label": "5Hz LM 设备",
+    "lm_device_info": "运行 5Hz LM 的设备。'Same as DiT' 表示与主模型共用同一设备；可选择另一块 GPU（如 'cuda:1'）实现双卡分担。",
     "backend_label": "5Hz LM 后端",
     "backend_info": "选择5Hz LM的后端: vllm(更快)或pt(PyTorch, 更兼容)。",
     "init_llm_label": "初始化 5Hz LM",

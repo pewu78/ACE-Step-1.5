@@ -11,6 +11,8 @@ except ImportError:
 import torch
 from loguru import logger
 
+from acestep.cuda_device_utils import get_cuda_device_index
+
 # Cached libc handle for mallopt/malloc_trim calls (Linux only).
 _LIBC = None
 _MALLOPT_APPLIED = False
@@ -62,7 +64,12 @@ class InitServiceMemoryBasicMixin:
         """Clear accelerator memory cache (CUDA, XPU, or MPS)."""
         device_type = self._device_type()
         if device_type == "cuda" and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+            idx = get_cuda_device_index(getattr(self, "device", "cuda"))
+            if idx != 0:
+                with torch.cuda.device(idx):
+                    torch.cuda.empty_cache()
+            else:
+                torch.cuda.empty_cache()
         elif device_type == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
             torch.xpu.empty_cache()
         elif device_type == "mps" and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
@@ -72,7 +79,11 @@ class InitServiceMemoryBasicMixin:
         """Synchronize accelerator operations (CUDA, XPU, or MPS)."""
         device_type = self._device_type()
         if device_type == "cuda" and torch.cuda.is_available():
-            torch.cuda.synchronize()
+            idx = get_cuda_device_index(getattr(self, "device", "cuda"))
+            if idx != 0:
+                torch.cuda.synchronize(idx)
+            else:
+                torch.cuda.synchronize()
         elif device_type == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
             torch.xpu.synchronize()
         elif device_type == "mps" and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
@@ -82,34 +93,48 @@ class InitServiceMemoryBasicMixin:
         """Get current accelerator memory usage in bytes, or 0 for unsupported backends."""
         device_type = self._device_type()
         if device_type == "cuda" and torch.cuda.is_available():
-            return torch.cuda.memory_allocated()
+            idx = get_cuda_device_index(getattr(self, "device", "cuda"))
+            return torch.cuda.memory_allocated(idx) if idx != 0 else torch.cuda.memory_allocated()
         return 0
 
     def _max_memory_allocated(self):
         """Get peak accelerator memory usage in bytes, or 0 for unsupported backends."""
         device_type = self._device_type()
         if device_type == "cuda" and torch.cuda.is_available():
-            return torch.cuda.max_memory_allocated()
+            idx = get_cuda_device_index(getattr(self, "device", "cuda"))
+            return torch.cuda.max_memory_allocated(idx) if idx != 0 else torch.cuda.max_memory_allocated()
         return 0
 
     def _is_on_target_device(self, tensor, target_device):
         """Check if tensor is on the target device (handles cuda vs cuda:0 comparison)."""
         if tensor is None:
             return True
+        target_index = None
         try:
             if isinstance(target_device, torch.device):
                 target_type = target_device.type
+                target_index = target_device.index
             else:
-                target_type = torch.device(str(target_device)).type
+                parsed = torch.device(str(target_device))
+                target_type = parsed.type
+                target_index = parsed.index
         except Exception:
-            target_type = str(target_device).strip().lower().split(":", 1)[0]
+            parts = str(target_device).strip().lower().split(":", 1)
+            target_type = parts[0]
             if not target_type:
                 logger.warning(
                     "[_is_on_target_device] Malformed target device value: {!r}",
                     target_device,
                 )
                 return False
-        return tensor.device.type == target_type
+            if len(parts) == 2 and parts[1].isdigit():
+                target_index = int(parts[1])
+        if tensor.device.type != target_type:
+            return False
+        tensor_index = getattr(tensor.device, "index", None)
+        if tensor_index is not None and target_index is not None:
+            return tensor_index == target_index
+        return True
 
     @staticmethod
     def _get_affine_quantized_tensor_class():

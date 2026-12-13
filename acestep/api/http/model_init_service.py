@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from typing import Any, Callable, Dict, Optional
 
+from acestep.cuda_device_utils import are_split_cuda_devices
 from acestep.gpu_config import (
     VRAM_AUTO_OFFLOAD_THRESHOLD_GB,
     get_gpu_config,
@@ -152,6 +153,7 @@ def initialize_models_for_request(
                 device=lm_device,
                 offload_to_cpu=lm_offload,
                 dtype=None,
+                dedicated_gpu=are_split_cuda_devices(device, lm_device),
             )
             if not llm_ok:
                 app_state._llm_initialized = False

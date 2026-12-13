@@ -23,6 +23,7 @@ from .generation.service_init import (  # noqa: F401
     refresh_checkpoints,
     init_service_wrapper,
     on_tier_change,
+    on_device_change,
 )
 from .generation.model_config import (  # noqa: F401
     is_pure_base_model,

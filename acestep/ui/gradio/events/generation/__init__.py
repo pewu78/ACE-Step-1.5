@@ -22,6 +22,7 @@ from .service_init import (
     refresh_checkpoints,
     init_service_wrapper,
     on_tier_change,
+    on_device_change,
 )
 from .model_config import (
     is_pure_base_model,

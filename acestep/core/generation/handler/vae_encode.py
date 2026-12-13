@@ -6,6 +6,7 @@ from typing import Optional
 import torch
 from loguru import logger
 
+from acestep.cuda_device_utils import get_cuda_device_index, is_cuda_device
 from acestep.gpu_config import get_gpu_memory_gb
 
 
@@ -44,7 +45,11 @@ class VaeEncodeMixin:
 
         # ---- PyTorch path (CUDA / MPS / CPU) ----
         if chunk_size is None:
-            gpu_memory = get_gpu_memory_gb()
+            gpu_memory = (
+                get_gpu_memory_gb(get_cuda_device_index(self.device))
+                if is_cuda_device(self.device)
+                else get_gpu_memory_gb()
+            )
             if gpu_memory <= 0 and self.device == "mps":
                 mem_gb = self._get_effective_mps_memory_gb()
                 if mem_gb is not None:

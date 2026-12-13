@@ -9,10 +9,17 @@ import sys
 import gradio as gr
 from loguru import logger
 
+from acestep.cuda_device_utils import (
+    are_split_cuda_devices,
+    get_cuda_device_index,
+    is_cuda_device,
+    resolve_lm_device,
+)
 from acestep.ui.gradio.i18n import t
 from acestep.gpu_config import (
     get_global_gpu_config, is_lm_model_size_allowed, find_best_lm_model_on_disk,
-    get_gpu_config_for_tier, set_global_gpu_config, GPU_TIER_LABELS, GPU_TIER_CONFIGS,
+    get_gpu_config, get_gpu_config_for_tier, get_gpu_device_name, get_gpu_memory_gb,
+    get_split_gpu_config, set_global_gpu_config, GPU_TIER_LABELS, GPU_TIER_CONFIGS,
     resolve_lm_backend,
 )
 from .model_config import is_pure_base_model, is_sft_model, is_xl_model, get_model_type_ui_settings
@@ -25,7 +32,7 @@ def _select_quantization_value(
 ) -> str | None:
     """Return the DiT quantization mode selected for the current UI state."""
     quant_value = "int8_weight_only" if quantization_enabled else None
-    if not quantization_enabled or device not in {"auto", "cuda"}:
+    if not quantization_enabled or (device != "auto" and not is_cuda_device(device)):
         return quant_value
 
     try:
@@ -35,7 +42,7 @@ def _select_quantization_value(
 
     try:
         if torch.cuda.is_available():
-            major, _ = torch.cuda.get_device_capability(0)
+            major, _ = torch.cuda.get_device_capability(get_cuda_device_index(device))
             if major < 7:
                 logger.info(
                     "Pre-Ampere CUDA detected: using w8a8_dynamic quantization for stability"
@@ -57,7 +64,7 @@ def init_service_wrapper(
     init_llm, lm_model_path, backend, use_flash_attention,
     offload_to_cpu, offload_dit_to_cpu, compile_model, quantization,
     mlx_dit=True, current_mode=None, current_batch_size=None,
-    vae_checkpoint=None,
+    vae_checkpoint=None, lm_device=None,
 ):
     """Wrapper for service initialization.
 
@@ -73,7 +80,13 @@ def init_service_wrapper(
         device=device,
     )
 
-    gpu_config = get_global_gpu_config()
+    effective_lm_device = resolve_lm_device(lm_device, device)
+    split_gpu = are_split_cuda_devices(device, effective_lm_device)
+    if split_gpu:
+        gpu_config = get_split_gpu_config(device, effective_lm_device)
+        set_global_gpu_config(gpu_config)
+    else:
+        gpu_config = get_global_gpu_config()
 
     if sys.platform == "darwin":
         if compile_model:
@@ -95,9 +108,9 @@ def init_service_wrapper(
                 f"⚠️ GPU tier {gpu_config.tier} ({gpu_config.gpu_memory_gb:.1f}GB) does not support LM on GPU. "
                 "Falling back to CPU for LM initialization."
             )
-            lm_device = "cpu"
+            resolved_lm_device = "cpu"
         else:
-            lm_device = device
+            resolved_lm_device = effective_lm_device
 
     if init_llm and lm_model_path and gpu_config.available_lm_models:
         if not is_lm_model_size_allowed(lm_model_path, gpu_config.available_lm_models):
@@ -139,9 +152,10 @@ def init_service_wrapper(
             checkpoint_dir=checkpoint_dir,
             lm_model_path=lm_model_path,
             backend=backend,
-            device=lm_device,
+            device=resolved_lm_device,
             offload_to_cpu=offload_to_cpu,
             dtype=None,
+            dedicated_gpu=split_gpu,
         )
 
         if lm_success:
@@ -208,6 +222,8 @@ def init_service_wrapper(
     )
 
     status += f"\n📊 GPU Config: tier={gpu_config.tier}, max_duration={max_duration}s, max_batch={max_batch}"
+    if split_gpu:
+        status += f", split_gpus=(DiT={device}, LM={effective_lm_device})"
     if gpu_config.available_lm_models:
         status += f", available_lm={gpu_config.available_lm_models}"
     else:
@@ -226,25 +242,8 @@ def init_service_wrapper(
     )
 
 
-def on_tier_change(selected_tier, llm_handler=None):
-    """Handle manual tier override from the UI dropdown.
-
-    Updates the global GPU config and returns gr.update() for all
-    affected UI components so they reflect the new tier's defaults.
-
-    Returns a tuple of gr.update() objects for:
-        (offload_to_cpu, offload_dit_to_cpu, compile_model, quantization,
-         backend_dropdown, lm_model_path, init_llm, batch_size_input,
-         audio_duration, gpu_info_display)
-    """
-    if not selected_tier or selected_tier not in GPU_TIER_CONFIGS:
-        logger.warning(f"Invalid tier selection: {selected_tier}")
-        return (gr.update(),) * 10
-
-    new_config = get_gpu_config_for_tier(selected_tier)
-    set_global_gpu_config(new_config)
-    logger.info(f"🔄 Tier manually changed to {selected_tier} — updating UI defaults")
-
+def _build_tier_ui_updates(new_config, llm_handler, gpu_info_text: str):
+    """Build the 10 Gradio component updates corresponding to ``new_config``."""
     if new_config.lm_backend_restriction == "pt_only":
         available_backends = ["pt"]
     elif new_config.lm_backend_restriction == "pt_mlx_only":
@@ -261,14 +260,6 @@ def on_tier_change(selected_tier, llm_handler=None):
 
     max_duration = new_config.max_duration_without_lm
     max_batch = new_config.max_batch_size_without_lm
-
-    tier_label = GPU_TIER_LABELS.get(selected_tier, selected_tier)
-    from acestep.gpu_config import get_gpu_device_name
-    _gpu_device_name = get_gpu_device_name()
-    gpu_info_text = (
-        f"🖥️ **{_gpu_device_name}** — {new_config.gpu_memory_gb:.1f} GB VRAM "
-        f"— {t('service.gpu_auto_tier')}: **{tier_label}**"
-    )
 
     return (
         gr.update(
@@ -306,3 +297,71 @@ def on_tier_change(selected_tier, llm_handler=None):
         ),
         gr.update(value=gpu_info_text),
     )
+
+
+def on_tier_change(selected_tier, llm_handler=None):
+    """Handle manual tier override from the UI dropdown.
+
+    Updates the global GPU config and returns gr.update() for all
+    affected UI components so they reflect the new tier's defaults.
+
+    Returns a tuple of gr.update() objects for:
+        (offload_to_cpu, offload_dit_to_cpu, compile_model, quantization,
+         backend_dropdown, lm_model_path, init_llm, batch_size_input,
+         audio_duration, gpu_info_display)
+    """
+    if not selected_tier or selected_tier not in GPU_TIER_CONFIGS:
+        logger.warning(f"Invalid tier selection: {selected_tier}")
+        return (gr.update(),) * 10
+
+    new_config = get_gpu_config_for_tier(selected_tier)
+    set_global_gpu_config(new_config)
+    logger.info(f"🔄 Tier manually changed to {selected_tier} — updating UI defaults")
+
+    tier_label = GPU_TIER_LABELS.get(selected_tier, selected_tier)
+    _gpu_device_name = get_gpu_device_name()
+    gpu_info_text = (
+        f"🖥️ **{_gpu_device_name}** — {new_config.gpu_memory_gb:.1f} GB VRAM "
+        f"— {t('service.gpu_auto_tier')}: **{tier_label}**"
+    )
+    return _build_tier_ui_updates(new_config, llm_handler, gpu_info_text)
+
+
+def on_device_change(device, lm_device, llm_handler=None):
+    """Recompute GPU tier defaults when DiT or LM device selection changes."""
+    effective_lm = resolve_lm_device(lm_device, device)
+    split_gpu = are_split_cuda_devices(device, effective_lm)
+    if split_gpu:
+        new_config = get_split_gpu_config(device, effective_lm)
+        dit_idx = get_cuda_device_index(device)
+        lm_idx = get_cuda_device_index(effective_lm)
+        dit_label = f"cuda:{dit_idx} {get_gpu_device_name(dit_idx)} ({get_gpu_memory_gb(dit_idx):.1f} GB)"
+        lm_label = f"cuda:{lm_idx} {get_gpu_device_name(lm_idx)} ({get_gpu_memory_gb(lm_idx):.1f} GB)"
+        tier_label = GPU_TIER_LABELS.get(new_config.tier, new_config.tier)
+        gpu_info_text = (
+            f"🖥️ **Split Multi-GPU:** DiT={dit_label} + LM={lm_label} "
+            f"— {t('service.gpu_auto_tier')}: **{tier_label}**"
+        )
+    else:
+        if is_cuda_device(device):
+            idx = get_cuda_device_index(device)
+            new_config = get_gpu_config(get_gpu_memory_gb(idx))
+            dev_name = get_gpu_device_name(idx)
+        elif device == "cpu":
+            new_config = get_gpu_config(0)
+            dev_name = "CPU only"
+        else:
+            new_config = get_gpu_config()
+            dev_name = get_gpu_device_name()
+        tier_label = GPU_TIER_LABELS.get(new_config.tier, new_config.tier)
+        gpu_info_text = (
+            f"🖥️ **{dev_name}** — {new_config.gpu_memory_gb:.1f} GB VRAM "
+            f"— {t('service.gpu_auto_tier')}: **{tier_label}**"
+        )
+
+    set_global_gpu_config(new_config)
+    logger.info(
+        f"🔄 Device changed (DiT={device}, LM={effective_lm}, split={split_gpu}) "
+        f"— tier={new_config.tier}"
+    )
+    return (*_build_tier_ui_updates(new_config, llm_handler, gpu_info_text), gr.update(value=new_config.tier))

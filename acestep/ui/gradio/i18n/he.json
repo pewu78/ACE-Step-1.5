@@ -44,6 +44,8 @@
     "device_info": "מכשיר עיבוד (מומלץ זיהוי אוטומטי).",
     "lm_model_path_label": "נתיב מודל 5Hz LM",
     "lm_model_path_info": "בחר את קובץ המודל 5Hz LM (נסרק אוטומטית).",
+    "lm_device_label": "מכשיר 5Hz LM",
+    "lm_device_info": "בחר היכן להריץ את 5Hz LM. 'Same as DiT' מריץ על המכשיר הראשי; בחר GPU אחר (למשל 'cuda:1') לפיצול בין שני כרטיסים.",
     "backend_label": "Backend של 5Hz LM",
     "backend_info": "בחר Backend עבור 5Hz LM: vllm (מהיר יותר) או pt (PyTorch, תואם יותר).",
     "init_llm_label": "אתחול 5Hz LM",

@@ -118,8 +118,9 @@ class ModelRunner:
         self.enforce_eager = config.enforce_eager
         self.world_size = config.tensor_parallel_size
         self.rank = rank
+        self.device_id = config.device_id + rank
         self.event = event
-        
+
         # Only initialize distributed if world_size > 1
         if self.world_size > 1:
             dist_port = find_available_port()
@@ -127,66 +128,71 @@ class ModelRunner:
             # Use gloo backend on Windows, nccl on Linux/other platforms
             backend = "gloo" if sys.platform == "win32" else "nccl"
             dist_utils.initialize_distributed(backend, f"tcp://127.0.0.1:{dist_port}", world_size=self.world_size, rank=rank)
-        
-        torch.cuda.set_device(rank)
+
         default_dtype = torch.get_default_dtype()
-        
-        # Detect GPU compute capability to determine bfloat16 support
-        # Bfloat16 requires Ampere (compute capability >= 8.0) or newer
-        gpu_props = torch.cuda.get_device_properties(rank)
-        # Use tuple comparison to handle compute capability correctly
-        # (e.g., 7.5 < 8.0, 8.0 >= 8.0, 8.6 >= 8.0, etc.)
-        supports_bfloat16 = (gpu_props.major, gpu_props.minor) >= (8, 0)
-        
-        # Use dtype instead of deprecated torch_dtype
-        config_dtype = getattr(hf_config, 'dtype', getattr(hf_config, 'torch_dtype', torch.bfloat16))
+        with torch.cuda.device(self.device_id):
+            # Detect GPU compute capability to determine bfloat16 support
+            # Bfloat16 requires Ampere (compute capability >= 8.0) or newer
+            gpu_props = torch.cuda.get_device_properties(self.device_id)
+            # Use tuple comparison to handle compute capability correctly
+            # (e.g., 7.5 < 8.0, 8.0 >= 8.0, 8.6 >= 8.0, etc.)
+            supports_bfloat16 = (gpu_props.major, gpu_props.minor) >= (8, 0)
 
-        # Validate and convert config_dtype to a valid torch floating-point dtype
-        # Default to bfloat16 for CUDA (required for Flash Attention 2) if GPU supports it
-        if config_dtype is None:
-            config_dtype = torch.bfloat16 if supports_bfloat16 else torch.float16
-        elif isinstance(config_dtype, str):
-            # Convert string dtype to torch dtype
-            dtype_map = {
-                'float32': torch.float32,
-                'float16': torch.float16,
-                'bfloat16': torch.bfloat16,
-                'float64': torch.float64,
-                'torch.float32': torch.float32,
-                'torch.float16': torch.float16,
-                'torch.bfloat16': torch.bfloat16,
-                'torch.float64': torch.float64,
-            }
-            config_dtype = dtype_map.get(config_dtype.lower(), torch.bfloat16 if supports_bfloat16 else torch.float16)
-        elif not isinstance(config_dtype, torch.dtype) or not config_dtype.is_floating_point:
-            # If not a valid floating-point torch dtype, default based on GPU capability
-            config_dtype = torch.bfloat16 if supports_bfloat16 else torch.float16
-        
-        # Override to float16 if config requested bfloat16 but GPU doesn't support it
-        if config_dtype == torch.bfloat16 and not supports_bfloat16:
-            print(f"[nanovllm] GPU {gpu_props.name} (compute capability {gpu_props.major}.{gpu_props.minor}) does not support bfloat16. Using float16 instead.", flush=True)
-            config_dtype = torch.float16
+            # Use dtype instead of deprecated torch_dtype
+            config_dtype = getattr(hf_config, 'dtype', getattr(hf_config, 'torch_dtype', torch.bfloat16))
 
-        self.dtype = config_dtype  # Save for later use
-        torch.set_default_dtype(config_dtype)
-        torch.set_default_device("cuda")
-        self.model = Qwen3ForCausalLM(hf_config)
-        _t0 = debug_start("load_model", prefix="tensor.vllm")
-        load_model(self.model, config.model)
-        debug_end("load_model", _t0, prefix="tensor.vllm")
-        self.sampler = Sampler()
-        
-        # Pre-allocate buffers for sampling (optimization: avoid repeated tensor creation)
-        # Must be called before warmup_model() since it uses these buffers
-        self._allocate_sample_buffers()
-        
-        self.warmup_model()
-        self.allocate_kv_cache()
-        if not self.enforce_eager:
-            self.capture_cudagraph()
-        
-        torch.set_default_device("cpu")
-        torch.set_default_dtype(default_dtype)
+            # Validate and convert config_dtype to a valid torch floating-point dtype
+            # Default to bfloat16 for CUDA (required for Flash Attention 2) if GPU supports it
+            if config_dtype is None:
+                config_dtype = torch.bfloat16 if supports_bfloat16 else torch.float16
+            elif isinstance(config_dtype, str):
+                # Convert string dtype to torch dtype
+                dtype_map = {
+                    'float32': torch.float32,
+                    'float16': torch.float16,
+                    'bfloat16': torch.bfloat16,
+                    'float64': torch.float64,
+                    'torch.float32': torch.float32,
+                    'torch.float16': torch.float16,
+                    'torch.bfloat16': torch.bfloat16,
+                    'torch.float64': torch.float64,
+                }
+                config_dtype = dtype_map.get(config_dtype.lower(), torch.bfloat16 if supports_bfloat16 else torch.float16)
+            elif not isinstance(config_dtype, torch.dtype) or not config_dtype.is_floating_point:
+                # If not a valid floating-point torch dtype, default based on GPU capability
+                config_dtype = torch.bfloat16 if supports_bfloat16 else torch.float16
+
+            # Override to float16 if config requested bfloat16 but GPU doesn't support it
+            if config_dtype == torch.bfloat16 and not supports_bfloat16:
+                print(f"[nanovllm] GPU {gpu_props.name} (compute capability {gpu_props.major}.{gpu_props.minor}) does not support bfloat16. Using float16 instead.", flush=True)
+                config_dtype = torch.float16
+
+            self.dtype = config_dtype  # Save for later use
+            try:
+                torch.set_default_dtype(config_dtype)
+                torch.set_default_device(f"cuda:{self.device_id}")
+                self.model = Qwen3ForCausalLM(hf_config)
+                _t0 = debug_start("load_model", prefix="tensor.vllm")
+                load_model(self.model, config.model)
+                debug_end("load_model", _t0, prefix="tensor.vllm")
+                self.sampler = Sampler()
+
+                # Pre-allocate buffers for sampling (optimization: avoid repeated tensor creation)
+                # Must be called before warmup_model() since it uses these buffers
+                self._allocate_sample_buffers()
+
+                self.warmup_model()
+                self.allocate_kv_cache()
+                if not self.enforce_eager:
+                    self.capture_cudagraph()
+            except Exception:
+                self.model = None
+                self.kv_cache = None
+                torch.cuda.empty_cache()
+                raise
+            finally:
+                torch.set_default_device("cpu")
+                torch.set_default_dtype(default_dtype)
 
         if self.world_size > 1:
             if rank == 0:
@@ -238,9 +244,10 @@ class ModelRunner:
             dist_utils.barrier()
             if self.rank == 0:
                 self.shm.unlink()
-        if not self.enforce_eager:
-            del self.graphs, self.graph_pool
-        torch.cuda.synchronize()
+        with torch.cuda.device(self.device_id):
+            if not self.enforce_eager:
+                del self.graphs, self.graph_pool
+            torch.cuda.synchronize(self.device_id)
         dist_utils.destroy_process_group()
 
     def loop(self):
@@ -271,15 +278,22 @@ class ModelRunner:
         if self.world_size > 1 and self.rank == 0:
             self.write_shm(method_name, *args)
         method = getattr(self, method_name, None)
-        return method(*args)
+        with torch.cuda.device(self.device_id):
+            return method(*args)
 
     def warmup_model(self):
         _t0 = debug_start("warmup_model", prefix="tensor.vllm")
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         max_num_batched_tokens, max_model_len = self.config.max_num_batched_tokens, self.config.max_model_len
-        num_seqs = min(max_num_batched_tokens // max_model_len, self.config.max_num_seqs)
-        seqs = [Sequence([0] * max_model_len) for _ in range(num_seqs)]
+        free_bytes, _ = torch.cuda.mem_get_info(self.device_id)
+        if free_bytes < 4 * 1024**3:
+            num_seqs = 1
+            warmup_len = min(max_model_len, 1024)
+        else:
+            num_seqs = min(max_num_batched_tokens // max_model_len, self.config.max_num_seqs)
+            warmup_len = max_model_len
+        seqs = [Sequence([0] * warmup_len) for _ in range(num_seqs)]
         self.run(seqs, True)
         torch.cuda.empty_cache()
         debug_end("warmup_model", _t0, prefix="tensor.vllm")
@@ -288,8 +302,8 @@ class ModelRunner:
         _t0 = debug_start("allocate_kv_cache", prefix="tensor.vllm")
         config = self.config
         hf_config = config.hf_config
-        free, total = torch.cuda.mem_get_info()
-        current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
+        free, total = torch.cuda.mem_get_info(self.device_id)
+        current = torch.cuda.memory_stats(self.device_id)["allocated_bytes.all.current"]
         
         # Account for per-process memory fraction (set via MAX_CUDA_VRAM simulation)
         import os as _os
@@ -300,7 +314,7 @@ class ModelRunner:
                 _total_gb = total / (1024 ** 3)
                 if _simulated_gb < _total_gb:
                     # Effective total and free are capped by simulation
-                    reserved = torch.cuda.memory_reserved()
+                    reserved = torch.cuda.memory_reserved(self.device_id)
                     total = int(_simulated_gb * (1024 ** 3))
                     free = max(0, total - reserved)
             except (ValueError, TypeError):
@@ -353,7 +367,15 @@ class ModelRunner:
             f"target: {target_total_usage / 1024**3:.2f} GB, block: {block_bytes / 1024**2:.2f} MB, "
             f"post_kv_free: {post_kv_free:.2f} GB)"
         )
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
+        self.kv_cache = torch.empty(
+            2,
+            hf_config.num_hidden_layers,
+            config.num_kvcache_blocks,
+            self.block_size,
+            num_kv_heads,
+            head_dim,
+            device=f"cuda:{self.device_id}",
+        )
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):

@@ -6,6 +6,7 @@ import torch
 from loguru import logger
 
 from acestep import gpu_config
+from acestep.cuda_device_utils import is_cuda_device, validate_cuda_device_index
 
 
 class InitServiceSetupMixin:
@@ -23,15 +24,17 @@ class InitServiceSetupMixin:
                 return "xpu"
             return "cpu"
 
-        if device == "cuda" and not gpu_config.is_cuda_available():
-            if gpu_config.is_mps_available():
-                logger.warning("[initialize_service] CUDA requested but unavailable. Falling back to MPS.")
-                return "mps"
-            if gpu_config.is_xpu_available():
-                logger.warning("[initialize_service] CUDA requested but unavailable. Falling back to XPU.")
-                return "xpu"
-            logger.warning("[initialize_service] CUDA requested but unavailable. Falling back to CPU.")
-            return "cpu"
+        if is_cuda_device(device):
+            if not gpu_config.is_cuda_available():
+                if gpu_config.is_mps_available():
+                    logger.warning("[initialize_service] CUDA requested but unavailable. Falling back to MPS.")
+                    return "mps"
+                if gpu_config.is_xpu_available():
+                    logger.warning("[initialize_service] CUDA requested but unavailable. Falling back to XPU.")
+                    return "xpu"
+                logger.warning("[initialize_service] CUDA requested but unavailable. Falling back to CPU.")
+                return "cpu"
+            return validate_cuda_device_index(device)
 
         if device == "mps" and not gpu_config.is_mps_available():
             if gpu_config.is_cuda_available():

@@ -44,6 +44,13 @@ os.environ["TORCHAUDIO_USE_BACKEND"] = "ffmpeg"
 try:
     # When executed as a module: `python -m acestep.acestep_v15_pipeline`
     from .cli_args import parse_quantization_arg
+    from .cuda_device_utils import (
+        are_split_cuda_devices,
+        get_cuda_device_index,
+        is_cuda_device,
+        resolve_lm_device,
+        validate_device_arg,
+    )
     from .handler import AceStepHandler
     from .llm_inference import LLMHandler
     from .dataset_handler import DatasetHandler
@@ -52,6 +59,7 @@ try:
     from .gpu_config import (
         get_gpu_config,
         get_gpu_memory_gb,
+        get_split_gpu_config,
         resolve_lm_backend,
         print_gpu_config_info,
         set_global_gpu_config,
@@ -66,6 +74,13 @@ except ImportError:
     if project_root not in sys.path:
         sys.path.insert(0, project_root)
     from acestep.cli_args import parse_quantization_arg
+    from acestep.cuda_device_utils import (
+        are_split_cuda_devices,
+        get_cuda_device_index,
+        is_cuda_device,
+        resolve_lm_device,
+        validate_device_arg,
+    )
     from acestep.handler import AceStepHandler
     from acestep.llm_inference import LLMHandler
     from acestep.dataset_handler import DatasetHandler
@@ -74,6 +89,7 @@ except ImportError:
     from acestep.gpu_config import (
         get_gpu_config,
         get_gpu_memory_gb,
+        get_split_gpu_config,
         resolve_lm_backend,
         print_gpu_config_info,
         set_global_gpu_config,
@@ -145,56 +161,12 @@ def main():
     """Main entry function"""
     import argparse
 
-    # Detect GPU memory and get configuration
+    # Detect GPU memory and get initial configuration
     gpu_config = get_gpu_config()
     set_global_gpu_config(gpu_config)  # Set global config for use across modules
 
-    gpu_memory_gb = gpu_config.gpu_memory_gb
     _is_mac = is_mps_platform()
-    # Enable auto-offload for GPUs below 20 GB.  16 GB GPUs cannot hold all
-    # models simultaneously (DiT ~4.7 + VAE ~0.3 + text_enc ~1.2 + LM â‰¥1.2 +
-    # activations) so they *must* offload.  The old threshold of 16 GB caused
-    # 16 GB GPUs to never offload, leading to OOM.
-    # Mac (Apple Silicon) uses unified memory â€” offloading provides no benefit.
-    auto_offload = (
-        (not _is_mac)
-        and gpu_memory_gb > 0
-        and gpu_memory_gb < VRAM_AUTO_OFFLOAD_THRESHOLD_GB
-    )
     _default_backend = gpu_config.recommended_backend
-
-    # Print GPU configuration info
-    print(f"\n{'=' * 60}")
-    print("GPU Configuration Detected:")
-    print(f"{'=' * 60}")
-    print(f"  GPU Memory: {gpu_memory_gb:.2f} GB")
-    print(f"  Configuration Tier: {gpu_config.tier}")
-    print(
-        f"  Max Duration (with LM): {gpu_config.max_duration_with_lm}s ({gpu_config.max_duration_with_lm // 60} min)"
-    )
-    print(
-        f"  Max Duration (without LM): {gpu_config.max_duration_without_lm}s ({gpu_config.max_duration_without_lm // 60} min)"
-    )
-    print(f"  Max Batch Size (with LM): {gpu_config.max_batch_size_with_lm}")
-    print(f"  Max Batch Size (without LM): {gpu_config.max_batch_size_without_lm}")
-    print(f"  Default LM Init: {gpu_config.init_lm_default}")
-    print(f"  Available LM Models: {gpu_config.available_lm_models or 'None'}")
-    print(f"{'=' * 60}\n")
-
-    if _is_mac:
-        print(
-            f"Apple Silicon (MPS) detected â€” unified memory {gpu_memory_gb:.1f}GB, no CPU offload needed, backend={_default_backend}"
-        )
-    elif auto_offload:
-        print(
-            f"Auto-enabling CPU offload (GPU {gpu_memory_gb:.1f}GB < {VRAM_AUTO_OFFLOAD_THRESHOLD_GB}GB threshold)"
-        )
-    elif gpu_memory_gb > 0:
-        print(
-            f"CPU offload disabled by default (GPU {gpu_memory_gb:.1f}GB >= {VRAM_AUTO_OFFLOAD_THRESHOLD_GB}GB threshold)"
-        )
-    else:
-        print("No GPU detected, running on CPU")
 
     # Define local outputs directory
     project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -278,10 +250,15 @@ def main():
     )
     parser.add_argument(
         "--device",
-        type=str,
-        default="auto",
-        choices=["auto", "cuda", "mps", "xpu", "cpu"],
-        help="Processing device (default: auto)",
+        type=validate_device_arg,
+        default=os.environ.get("ACESTEP_DEVICE") or "auto",
+        help="Processing device for DiT/VAE/Text Encoder: auto, cuda, cuda:<N>, mps, xpu, cpu (default: auto)",
+    )
+    parser.add_argument(
+        "--lm_device",
+        type=lambda v: validate_device_arg(v, allow_same=True),
+        default=os.environ.get("ACESTEP_LM_DEVICE") or None,
+        help="Optional separate device for 5Hz LM (e.g., 'cuda:1', 'same'). Defaults to --device.",
     )
     parser.add_argument(
         "--init_llm",
@@ -298,7 +275,7 @@ def main():
     parser.add_argument(
         "--backend",
         type=str,
-        default=_default_backend,
+        default=None,
         choices=["vllm", "pt", "mlx"],
         help=f"5Hz LM backend (default: {_default_backend}, use 'mlx' for native Apple Silicon acceleration)",
     )
@@ -311,40 +288,23 @@ def main():
     parser.add_argument(
         "--offload_to_cpu",
         type=lambda x: x.lower() in ["true", "1", "yes"],
-        default=auto_offload,
-        help=f"Offload models to CPU (default: {'True' if auto_offload else 'False'}, auto-detected based on GPU VRAM)",
-    )
-    _default_offload_dit = (
-        gpu_config.offload_dit_to_cpu_default if not _is_mac else False
+        default=None,
+        help="Offload models to CPU (default: auto-detected based on GPU VRAM)",
     )
     parser.add_argument(
         "--offload_dit_to_cpu",
         type=lambda x: x.lower() in ["true", "1", "yes"],
-        default=_default_offload_dit,
-        help=f"Offload DiT to CPU after diffusion (default: {_default_offload_dit}, auto-detected based on GPU tier)",
+        default=None,
+        help="Offload DiT to CPU after diffusion (default: auto-detected based on GPU tier)",
     )
-    _default_quantization = None
-    if gpu_config.quantization_default and not _is_mac:
-        _default_quantization = "int8_weight_only"
-        try:
-            import torch
-            if torch.cuda.is_available():
-                major, _ = torch.cuda.get_device_capability(0)
-                if major < 7:
-                    _default_quantization = "w8a8_dynamic"
-        except Exception as exc:
-            logger.warning(
-                "[parse_args] CUDA capability probe failed while resolving quantization default: {}",
-                exc,
-            )
     parser.add_argument(
         "--quantization",
         type=parse_quantization_arg,
-        default=_default_quantization,
+        default=argparse.SUPPRESS,
         help=(
             "DiT quantization method: int8_weight_only, fp8_weight_only, "
             "w8a8_dynamic, or none "
-            f"(default: {_default_quantization}, auto-detected based on GPU tier)"
+            "(default: auto-detected based on GPU tier)"
         ),
     )
     parser.add_argument(
@@ -390,6 +350,83 @@ def main():
 
     args = parser.parse_args()
 
+    effective_lm_device = resolve_lm_device(args.lm_device, args.device)
+    split_gpu = are_split_cuda_devices(args.device, effective_lm_device)
+    if split_gpu:
+        gpu_config = get_split_gpu_config(args.device, effective_lm_device)
+        set_global_gpu_config(gpu_config)
+    elif is_cuda_device(args.device) and get_cuda_device_index(args.device) != 0:
+        gpu_config = get_gpu_config(get_gpu_memory_gb(get_cuda_device_index(args.device)))
+        set_global_gpu_config(gpu_config)
+
+    gpu_memory_gb = gpu_config.gpu_memory_gb
+    auto_offload = (
+        gpu_config.offload_to_cpu_default
+        if split_gpu
+        else ((not _is_mac) and gpu_memory_gb > 0 and gpu_memory_gb < VRAM_AUTO_OFFLOAD_THRESHOLD_GB)
+    )
+    _default_backend = gpu_config.recommended_backend
+    if args.backend is None:
+        args.backend = _default_backend
+    if args.offload_to_cpu is None:
+        args.offload_to_cpu = auto_offload
+    if args.offload_dit_to_cpu is None:
+        args.offload_dit_to_cpu = gpu_config.offload_dit_to_cpu_default if not _is_mac else False
+    if not hasattr(args, "quantization"):
+        _default_quantization = None
+        if gpu_config.quantization_default and not _is_mac:
+            _default_quantization = "int8_weight_only"
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    major, _ = torch.cuda.get_device_capability(get_cuda_device_index(args.device))
+                    if major < 7:
+                        _default_quantization = "w8a8_dynamic"
+            except Exception as exc:
+                print(
+                    f"[parse_args] CUDA capability probe failed while resolving quantization default: {exc}"
+                )
+        args.quantization = _default_quantization
+
+    # Print GPU configuration info
+    print(f"\n{'=' * 60}")
+    print("GPU Configuration Detected:")
+    print(f"{'=' * 60}")
+    if split_gpu:
+        print(f"  Multi-GPU Split Mode: DiT={args.device}, 5Hz LM={effective_lm_device}")
+    print(f"  GPU Memory: {gpu_memory_gb:.2f} GB")
+    print(f"  Configuration Tier: {gpu_config.tier}")
+    print(
+        f"  Max Duration (with LM): {gpu_config.max_duration_with_lm}s ({gpu_config.max_duration_with_lm // 60} min)"
+    )
+    print(
+        f"  Max Duration (without LM): {gpu_config.max_duration_without_lm}s ({gpu_config.max_duration_without_lm // 60} min)"
+    )
+    print(f"  Max Batch Size (with LM): {gpu_config.max_batch_size_with_lm}")
+    print(f"  Max Batch Size (without LM): {gpu_config.max_batch_size_without_lm}")
+    print(f"  Default LM Init: {gpu_config.init_lm_default}")
+    print(f"  Available LM Models: {gpu_config.available_lm_models or 'None'}")
+    print(f"{'=' * 60}\n")
+
+    if _is_mac:
+        print(
+            f"Apple Silicon (MPS) detected — unified memory {gpu_memory_gb:.1f}GB, no CPU offload needed, backend={_default_backend}"
+        )
+    elif split_gpu:
+        print(
+            f"Multi-GPU split mode enabled (DiT on {args.device}, LM on {effective_lm_device}) — offload_to_cpu={args.offload_to_cpu}"
+        )
+    elif auto_offload:
+        print(
+            f"Auto-enabling CPU offload (GPU {gpu_memory_gb:.1f}GB < {VRAM_AUTO_OFFLOAD_THRESHOLD_GB}GB threshold)"
+        )
+    elif gpu_memory_gb > 0:
+        print(
+            f"CPU offload disabled by default (GPU {gpu_memory_gb:.1f}GB >= {VRAM_AUTO_OFFLOAD_THRESHOLD_GB}GB threshold)"
+        )
+    else:
+        print("No GPU detected, running on CPU")
+
     # Enable API requires init_service
     if args.enable_api:
         args.init_service = True
@@ -426,27 +463,34 @@ def main():
     if args.service_mode:
         print(f"  Backend: {args.backend}")
 
-    # Auto-enable CPU offload for tier6 GPUs (16-24GB) when using the 4B LM model
-    # The 4B LM (~8GB) + DiT (~4.7GB) + VAE + text encoder exceeds 16-20GB with activations
-    if not args.offload_to_cpu and args.lm_model_path and "4B" in args.lm_model_path:
-        if 0 < gpu_memory_gb <= 24:
-            args.offload_to_cpu = True
+    if split_gpu:
+        lm_gpu_gb = get_gpu_memory_gb(get_cuda_device_index(effective_lm_device))
+        if args.lm_model_path and "4B" in args.lm_model_path and 0 < lm_gpu_gb < 10.5:
             print(
-                f"Auto-enabling CPU offload (4B LM model requires offloading on {gpu_memory_gb:.0f}GB GPU)"
+                f"WARNING: 4B LM model may exceed free VRAM on dedicated LM GPU ({effective_lm_device}, {lm_gpu_gb:.1f}GB)."
             )
+    else:
+        # Auto-enable CPU offload for tier6 GPUs (16-24GB) when using the 4B LM model
+        # The 4B LM (~8GB) + DiT (~4.7GB) + VAE + text encoder exceeds 16-20GB with activations
+        if not args.offload_to_cpu and args.lm_model_path and "4B" in args.lm_model_path:
+            if 0 < gpu_memory_gb <= 24:
+                args.offload_to_cpu = True
+                print(
+                    f"Auto-enabling CPU offload (4B LM model requires offloading on {gpu_memory_gb:.0f}GB GPU)"
+                )
 
-    # Safety: on 16GB GPUs, prevent selecting LM models that are too large.
-    # Even with offloading, a 4B LM (8 GB weights + KV cache) leaves almost no
-    # headroom for DiT activations on a 16 GB card.
-    if args.lm_model_path and 0 < gpu_memory_gb < VRAM_AUTO_OFFLOAD_THRESHOLD_GB:
-        if "4B" in args.lm_model_path:
-            # Downgrade to 1.7B if available
-            fallback = args.lm_model_path.replace("4B", "1.7B")
-            print(
-                f"WARNING: 4B LM model is too large for {gpu_memory_gb:.0f}GB GPU. "
-                f"Downgrading to 1.7B variant: {fallback}"
-            )
-            args.lm_model_path = fallback
+        # Safety: on 16GB GPUs, prevent selecting LM models that are too large.
+        # Even with offloading, a 4B LM (8 GB weights + KV cache) leaves almost no
+        # headroom for DiT activations on a 16 GB card.
+        if args.lm_model_path and 0 < gpu_memory_gb < VRAM_AUTO_OFFLOAD_THRESHOLD_GB:
+            if "4B" in args.lm_model_path:
+                # Downgrade to 1.7B if available
+                fallback = args.lm_model_path.replace("4B", "1.7B")
+                print(
+                    f"WARNING: 4B LM model is too large for {gpu_memory_gb:.0f}GB GPU. "
+                    f"Downgrading to 1.7B variant: {fallback}"
+                )
+                args.lm_model_path = fallback
 
     try:
         init_params = None
@@ -567,15 +611,16 @@ def main():
                         )
 
                     print(
-                        f"Initializing 5Hz LM: {args.lm_model_path} on {args.device}..."
+                        f"Initializing 5Hz LM: {args.lm_model_path} on {effective_lm_device}..."
                     )
                     lm_status, lm_success = llm_handler.initialize(
                         checkpoint_dir=checkpoint_dir,
                         lm_model_path=args.lm_model_path,
                         backend=args.backend,
-                        device=args.device,
+                        device=effective_lm_device,
                         offload_to_cpu=args.offload_to_cpu,
                         dtype=None,
+                        dedicated_gpu=split_gpu,
                     )
 
                     if lm_success:
@@ -595,6 +640,7 @@ def main():
                 "checkpoint": args.checkpoint,
                 "config_path": args.config_path,
                 "device": args.device,
+                "lm_device": args.lm_device or "same",
                 "init_llm": args.init_llm,
                 "lm_model_path": args.lm_model_path,
                 "backend": args.backend,
@@ -624,6 +670,8 @@ def main():
                 "language": args.language,
                 "output_dir": output_dir,  # Pass output dir to UI
                 "default_batch_size": args.batch_size,  # Pass user-specified default batch size
+                "device": args.device,
+                "lm_device": args.lm_device or "same",
             }
 
         demo = create_demo(init_params=init_params, language=args.language)

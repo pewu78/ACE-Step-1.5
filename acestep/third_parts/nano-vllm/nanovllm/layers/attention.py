@@ -16,6 +16,7 @@ def _debug_log(msg: str):
 # Optional dependencies: Triton (for KV cache kernel) and Flash Attention
 _HAS_TRITON = False
 _HAS_FLASH_ATTN = False
+_FLASH_ATTN_DEVICE_SUPPORT: dict[int, bool] = {}
 
 try:
     import triton
@@ -25,10 +26,33 @@ except ImportError:
     pass
 
 try:
-    from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+    from flash_attn import flash_attn_func, flash_attn_varlen_func, flash_attn_with_kvcache
     _HAS_FLASH_ATTN = True
 except ImportError:
     pass
+
+
+def _flash_attn_supported_on_device(device_index: int) -> bool:
+    """Return whether compiled ``flash_attn`` kernels can run on ``cuda:{device_index}``."""
+    if not _HAS_FLASH_ATTN:
+        return False
+    if device_index in _FLASH_ATTN_DEVICE_SUPPORT:
+        return _FLASH_ATTN_DEVICE_SUPPORT[device_index]
+    try:
+        with torch.cuda.device(device_index):
+            q = torch.empty((1, 1, 1, 64), device=f"cuda:{device_index}", dtype=torch.bfloat16)
+            flash_attn_func(q, q, q)
+            torch.cuda.synchronize(device_index)
+        _FLASH_ATTN_DEVICE_SUPPORT[device_index] = True
+        return True
+    except RuntimeError:
+        print(
+            f"[nanovllm] flash_attn kernel unsupported on cuda:{device_index}; "
+            "using PyTorch SDPA fallback",
+            flush=True,
+        )
+        _FLASH_ATTN_DEVICE_SUPPORT[device_index] = False
+        return False
 
 
 # ============================================================
@@ -121,6 +145,24 @@ def store_kvcache(
 # SDPA-based attention (fallback when Flash Attention unavailable)
 # ============================================================
 
+def _sdpa_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    scale: float,
+    is_causal: bool,
+    num_heads: int,
+    num_kv_heads: int,
+) -> torch.Tensor:
+    """Run SDPA, expanding GQA KV heads explicitly to keep fused CUDA kernels active."""
+    if num_heads != num_kv_heads:
+        repeats = num_heads // num_kv_heads
+        k = k.repeat_interleave(repeats, dim=1)
+        v = v.repeat_interleave(repeats, dim=1)
+    return F.scaled_dot_product_attention(q, k, v, scale=scale, is_causal=is_causal)
+
+
 def _sdpa_varlen_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -151,7 +193,6 @@ def _sdpa_varlen_prefill(
     """
     num_seqs = cu_seqlens_q.shape[0] - 1
     outputs = []
-    enable_gqa = num_heads != num_kv_heads
 
     for i in range(num_seqs):
         q_start = cu_seqlens_q[i].item()
@@ -164,8 +205,14 @@ def _sdpa_varlen_prefill(
         ki = k[k_start:k_end].unsqueeze(0).transpose(1, 2)
         vi = v[k_start:k_end].unsqueeze(0).transpose(1, 2)
 
-        oi = F.scaled_dot_product_attention(
-            qi, ki, vi, scale=scale, is_causal=True, enable_gqa=enable_gqa
+        oi = _sdpa_attention(
+            qi,
+            ki,
+            vi,
+            scale=scale,
+            is_causal=True,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
         )
 
         # [1, heads, seq_len, dim] -> [seq_len, heads, dim]
@@ -204,7 +251,6 @@ def _sdpa_prefill_with_paged_cache(
     block_size = k_cache.shape[1]
     num_seqs = cu_seqlens_q.shape[0] - 1
     outputs = []
-    enable_gqa = num_heads != num_kv_heads
 
     for i in range(num_seqs):
         q_start = cu_seqlens_q[i].item()
@@ -222,8 +268,14 @@ def _sdpa_prefill_with_paged_cache(
         ki = ki.unsqueeze(0).transpose(1, 2)
         vi = vi.unsqueeze(0).transpose(1, 2)
 
-        oi = F.scaled_dot_product_attention(
-            qi, ki, vi, scale=scale, is_causal=True, enable_gqa=enable_gqa
+        oi = _sdpa_attention(
+            qi,
+            ki,
+            vi,
+            scale=scale,
+            is_causal=True,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
         )
         outputs.append(oi.transpose(1, 2).squeeze(0))
 
@@ -261,7 +313,6 @@ def _sdpa_decode_with_paged_cache(
     batch_size = q.shape[0]
     block_size = k_cache.shape[1]
     outputs = []
-    enable_gqa = num_heads != num_kv_heads
 
     for i in range(batch_size):
         ctx_len = context_lens[i].item()
@@ -277,8 +328,14 @@ def _sdpa_decode_with_paged_cache(
         ki = ki.unsqueeze(0).transpose(1, 2)        # [1, num_kv_heads, ctx_len, head_dim]
         vi = vi.unsqueeze(0).transpose(1, 2)        # [1, num_kv_heads, ctx_len, head_dim]
 
-        oi = F.scaled_dot_product_attention(
-            qi, ki, vi, scale=scale, is_causal=False, enable_gqa=enable_gqa
+        oi = _sdpa_attention(
+            qi,
+            ki,
+            vi,
+            scale=scale,
+            is_causal=False,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
         )
         outputs.append(oi.transpose(1, 2).squeeze(0))  # [1, num_heads, head_dim]
 
@@ -324,7 +381,8 @@ class Attention(nn.Module):
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
 
-        if _HAS_FLASH_ATTN:
+        device_idx = q.device.index if q.device.index is not None else 0
+        if _HAS_FLASH_ATTN and _flash_attn_supported_on_device(device_idx):
             return self._forward_flash_attn(q, k, v, k_cache, v_cache, context)
         else:
             return self._forward_sdpa(q, k, v, k_cache, v_cache, context)

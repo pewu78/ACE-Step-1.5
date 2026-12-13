@@ -46,6 +46,8 @@
     "vae_info": "Which VAE to load. 'official' is the bundled Oobleck VAE that ships with the main model. Community fine-tunes (e.g. 'scragvae') are auto-downloaded into <checkpoints>/<name>/ on first use. Override with the ACESTEP_VAE_CHECKPOINT env var.",
     "lm_model_path_label": "5Hz LM Model Path",
     "lm_model_path_info": "The language model that powers Think mode, CoT metadata, caption enhancement, and semantic code generation. Required for Think mode. Larger LMs produce better results but need more VRAM.",
+    "lm_device_label": "5Hz LM Device",
+    "lm_device_info": "Which device runs the 5Hz LM. 'Same as DiT' runs on the main device; pick another GPU (e.g. 'cuda:1') to split DiT and LM across two GPUs.",
     "backend_label": "5Hz LM Backend",
     "backend_info": "Engine for the 5Hz LM. vLLM = significantly faster inference, recommended for NVIDIA GPUs with ≥8GB VRAM. PyTorch (pt) = slower but works on all hardware (CPU, MPS, XPU). Use pt if vLLM won't install or you're on non-NVIDIA hardware.",
     "init_llm_label": "Initialize 5Hz LM",

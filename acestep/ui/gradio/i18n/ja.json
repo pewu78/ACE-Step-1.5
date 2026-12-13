@@ -44,6 +44,8 @@
     "device_info": "処理デバイス(自動検出を推奨)。",
     "lm_model_path_label": "5Hz LM モデルパス",
     "lm_model_path_info": "5Hz LMモデルチェックポイントを選択(チェックポイントから自動スキャン)。",
+    "lm_device_label": "5Hz LM デバイス",
+    "lm_device_info": "5Hz LMを実行するデバイス。'Same as DiT'はDiTと同じデバイスを使用します。別のGPU(例: 'cuda:1')を選ぶと2枚のGPUに分割できます。",
     "backend_label": "5Hz LM バックエンド",
     "backend_info": "5Hz LMのバックエンドを選択: vllm(高速)またはpt(PyTorch、より互換性あり)。",
     "init_llm_label": "5Hz LM を初期化",

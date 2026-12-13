@@ -8,6 +8,7 @@ import torch
 from loguru import logger
 
 from acestep import gpu_config
+from acestep.cuda_device_utils import get_cuda_device_index, is_cuda_device
 from .init_service_loader_components import InitServiceLoaderComponentsMixin
 
 
@@ -131,19 +132,32 @@ class InitServiceLoaderMixin(InitServiceLoaderComponentsMixin):
             if getattr(self, "model", None) is not None:
                 del self.model
                 self.model = None
-            torch.cuda.empty_cache()
-            try:
-                torch.cuda.synchronize()
-            except RuntimeError as exc:
-                logger.warning(
-                    "[initialize_service] cuda.synchronize() failed during pre-load cleanup: {}. "
-                    "Continuing with fresh load attempt.",
-                    exc,
-                )
+            cuda_idx = get_cuda_device_index(device) if is_cuda_device(device) else 0
+            if cuda_idx != 0:
+                with torch.cuda.device(cuda_idx):
+                    torch.cuda.empty_cache()
+                    try:
+                        torch.cuda.synchronize()
+                    except RuntimeError as exc:
+                        logger.warning(
+                            "[initialize_service] cuda.synchronize() failed during pre-load cleanup: {}. "
+                            "Continuing with fresh load attempt.",
+                            exc,
+                        )
+            else:
+                torch.cuda.empty_cache()
+                try:
+                    torch.cuda.synchronize()
+                except RuntimeError as exc:
+                    logger.warning(
+                        "[initialize_service] cuda.synchronize() failed during pre-load cleanup: {}. "
+                        "Continuing with fresh load attempt.",
+                        exc,
+                    )
 
         if use_flash_attention and self.is_flash_attention_available(device):
             attn_implementation = "flash_attention_2"
-        elif device == "cuda" and not gpu_config.cuda_supports_bfloat16():
+        elif is_cuda_device(device) and not gpu_config.cuda_supports_bfloat16(get_cuda_device_index(device)):
             # Pre-Ampere GPUs (compute capability < 8.0) run in float16 which
             # can overflow in SDPA's fused softmax with longer sequences,
             # producing NaN/Inf latents (see issues #924, #927).  Eager

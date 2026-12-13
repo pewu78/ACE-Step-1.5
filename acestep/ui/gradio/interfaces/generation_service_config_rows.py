@@ -5,6 +5,7 @@ from typing import Any
 
 import gradio as gr
 
+from acestep.cuda_device_utils import build_device_dropdown_choices, list_cuda_devices
 from acestep.gpu_config import (
     GPU_TIER_LABELS,
     find_best_lm_model_on_disk,
@@ -50,10 +51,20 @@ def build_gpu_info_and_tier(gpu_config: Any) -> dict[str, Any]:
         A component map containing ``gpu_info_display`` and ``tier_dropdown``.
     """
 
-    gpu_text = (
-        f"\U0001f5a5\ufe0f **{get_gpu_device_name()}** \u2014 {gpu_config.gpu_memory_gb:.1f} GB VRAM "
-        f"\u2014 {t('service.gpu_auto_tier')}: **{GPU_TIER_LABELS.get(gpu_config.tier, gpu_config.tier)}**"
-    )
+    cuda_devices = list_cuda_devices()
+    if len(cuda_devices) > 1:
+        gpus_summary = " + ".join(
+            f"cuda:{idx} {name} ({gb:.1f} GB)" for idx, name, gb in cuda_devices
+        )
+        gpu_text = (
+            f"\U0001f5a5\ufe0f **Multi-GPU ({len(cuda_devices)}):** {gpus_summary} "
+            f"\u2014 {t('service.gpu_auto_tier')}: **{GPU_TIER_LABELS.get(gpu_config.tier, gpu_config.tier)}**"
+        )
+    else:
+        gpu_text = (
+            f"\U0001f5a5\ufe0f **{get_gpu_device_name()}** \u2014 {gpu_config.gpu_memory_gb:.1f} GB VRAM "
+            f"\u2014 {t('service.gpu_auto_tier')}: **{GPU_TIER_LABELS.get(gpu_config.tier, gpu_config.tier)}**"
+        )
     with gr.Row():
         gpu_info_display = gr.Markdown(value=gpu_text)
     with gr.Row():
@@ -137,9 +148,12 @@ def build_model_device_controls(
             info=t("service.model_path_info"),
             elem_classes=["has-info-container"],
         )
-        device_value = params.get("device", "auto") if service_pre_initialized else "auto"
+        device_choices = build_device_dropdown_choices(include_same=False)
+        device_values = [val for _, val in device_choices]
+        raw_device = params.get("device", "auto")
+        device_value = raw_device if raw_device in device_values else "auto"
         device = gr.Dropdown(
-            choices=["auto", "cuda", "mps", "xpu", "cpu"],
+            choices=device_choices,
             value=device_value,
             label=t("service.device_label"),
             info=t("service.device_info"),
@@ -216,6 +230,17 @@ def build_lm_backend_controls(
             ),
             elem_classes=["has-info-container"],
         )
+        lm_device_choices = build_device_dropdown_choices(include_same=True)
+        lm_device_values = [val for _, val in lm_device_choices]
+        raw_lm_device = params.get("lm_device") or os.environ.get("ACESTEP_LM_DEVICE") or "same"
+        lm_device_value = raw_lm_device if raw_lm_device in lm_device_values else "same"
+        lm_device = gr.Dropdown(
+            choices=lm_device_choices,
+            value=lm_device_value,
+            label=t("service.lm_device_label"),
+            info=t("service.lm_device_info"),
+            elem_classes=["has-info-container"],
+        )
         backend_dropdown = gr.Dropdown(
             choices=available_backends,
             value=(
@@ -234,5 +259,6 @@ def build_lm_backend_controls(
         )
     return {
         "lm_model_path": lm_model_path,
+        "lm_device": lm_device,
         "backend_dropdown": backend_dropdown,
     }

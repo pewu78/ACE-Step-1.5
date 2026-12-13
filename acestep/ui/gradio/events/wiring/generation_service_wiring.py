@@ -92,6 +92,26 @@ def register_generation_service_handlers(
         ],
     )
 
+    device_change_outputs = [
+        generation_section["offload_to_cpu_checkbox"],
+        generation_section["offload_dit_to_cpu_checkbox"],
+        generation_section["compile_model_checkbox"],
+        generation_section["quantization_checkbox"],
+        generation_section["backend_dropdown"],
+        generation_section["lm_model_path"],
+        generation_section["init_llm_checkbox"],
+        generation_section["batch_size_input"],
+        generation_section["audio_duration"],
+        generation_section["gpu_info_display"],
+        generation_section["tier_dropdown"],
+    ]
+    for _dev_key in ("device", "lm_device"):
+        generation_section[_dev_key].change(
+            fn=lambda dev, lm_dev: gen_h.on_device_change(dev, lm_dev, llm_handler),
+            inputs=[generation_section["device"], generation_section["lm_device"]],
+            outputs=device_change_outputs,
+        )
+
     init_event = generation_section["init_btn"].click(
         fn=lambda *args: gen_h.init_service_wrapper(dit_handler, llm_handler, *args),
         inputs=[
@@ -110,6 +130,7 @@ def register_generation_service_handlers(
             generation_section["generation_mode"],
             generation_section["batch_size_input"],
             generation_section["vae_checkpoint"],
+            generation_section["lm_device"],
         ],
         outputs=[
             generation_section["init_status"],

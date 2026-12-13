@@ -270,9 +270,12 @@ class GPUConfig:
     mlx_vae_chunk_size: int = 512
 
 
-def _apply_lm_backend_compatibility_overrides(config: GPUConfig) -> GPUConfig:
+def _apply_lm_backend_compatibility_overrides(
+    config: GPUConfig,
+    device_index: int = 0,
+) -> GPUConfig:
     """Apply runtime hardware overrides for LM backend selection."""
-    if is_legacy_cuda_gpu():
+    if is_legacy_cuda_gpu(device_index):
         logger.info(
             "Legacy CUDA GPU detected (pre-Volta compute capability): "
             "forcing 5Hz LM backend recommendation to PyTorch."
@@ -473,9 +476,12 @@ GPU_TIER_CONFIGS = {
 GPU_TIER_CONFIGS["tier6"] = GPU_TIER_CONFIGS["tier6b"]
 
 
-def get_gpu_memory_gb() -> float:
+def get_gpu_memory_gb(device_index: int = 0) -> float:
     """
     Get GPU memory in GB. Returns 0 if no GPU is available.
+
+    Args:
+        device_index: CUDA/XPU device index to inspect (default: 0).
 
     Debug Mode:
         Set environment variable MAX_CUDA_VRAM to override the detected GPU memory.
@@ -502,7 +508,7 @@ def get_gpu_memory_gb() -> float:
                 import torch
 
                 if torch.cuda.is_available():
-                    total_bytes = torch.cuda.get_device_properties(0).total_memory
+                    total_bytes = torch.cuda.get_device_properties(device_index).total_memory
                     total_gb = total_bytes / (1024**3)
                     if simulated_gb < total_gb:
                         # When simulating a smaller GPU on a larger one, the host
@@ -520,7 +526,10 @@ def get_gpu_memory_gb() -> float:
                         fraction = allocator_budget_gb / total_gb
                         # Clamp to [0.01, 1.0] to satisfy PyTorch constraints
                         fraction = max(0.01, min(1.0, fraction))
-                        torch.cuda.set_per_process_memory_fraction(fraction)
+                        if device_index == 0:
+                            torch.cuda.set_per_process_memory_fraction(fraction)
+                        else:
+                            torch.cuda.set_per_process_memory_fraction(fraction, device_index)
                         logger.warning(
                             f"⚠️ DEBUG MODE: Set CUDA memory fraction to {fraction:.4f} "
                             f"(allocator_budget={allocator_budget_gb:.2f}GB, "
@@ -565,17 +574,19 @@ def get_gpu_memory_gb() -> float:
         import torch
 
         if torch.cuda.is_available():
-            # Get total memory of the first GPU in GB
-            total_memory = torch.cuda.get_device_properties(0).total_memory
+            count = torch.cuda.device_count()
+            idx = device_index if (isinstance(count, int) and 0 <= device_index < count) else 0
+            # Get total memory of the target GPU in GB
+            total_memory = torch.cuda.get_device_properties(idx).total_memory
             memory_gb = total_memory / (1024**3)  # Convert bytes to GB
-            device_name = torch.cuda.get_device_name(0)
+            device_name = torch.cuda.get_device_name(idx)
             is_rocm = hasattr(torch.version, "hip") and torch.version.hip is not None
             if is_rocm:
                 logger.info(
                     f"ROCm GPU detected: {device_name} ({memory_gb:.1f} GB, HIP {torch.version.hip})"
                 )
             else:
-                logger.info(f"CUDA GPU detected: {device_name} ({memory_gb:.1f} GB)")
+                logger.info(f"CUDA GPU[{idx}] detected: {device_name} ({memory_gb:.1f} GB)")
             return memory_gb
         elif hasattr(torch, "xpu") and torch.xpu.is_available():
             # Get total memory of the first XPU in GB
@@ -974,7 +985,10 @@ def find_best_lm_model_on_disk(
 
 
 def get_lm_gpu_memory_ratio(
-    model_path: str, total_gpu_memory_gb: float
+    model_path: str,
+    total_gpu_memory_gb: float,
+    device_index: Optional[int] = None,
+    reserve_for_dit: bool = True,
 ) -> Tuple[float, float]:
     """
     Calculate GPU memory utilization ratio for LM model.
@@ -987,6 +1001,10 @@ def get_lm_gpu_memory_ratio(
     Args:
         model_path: LM model path (e.g., "acestep-5Hz-lm-0.6B")
         total_gpu_memory_gb: Total GPU memory in GB (used as fallback)
+        device_index: Optional CUDA device index to inspect. When ``None``,
+            queries the current default CUDA device.
+        reserve_for_dit: Whether to reserve 1.5 GB for DiT activations (disable
+            when the LM runs on a dedicated GPU).
 
     Returns:
         Tuple of (gpu_memory_utilization_ratio, target_memory_gb)
@@ -1008,7 +1026,10 @@ def get_lm_gpu_memory_ratio(
         import torch
 
         if torch.cuda.is_available():
-            free_bytes, total_bytes = torch.cuda.mem_get_info()
+            if device_index is None:
+                free_bytes, total_bytes = torch.cuda.mem_get_info()
+            else:
+                free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
             free_gb = free_bytes / (1024**3)
             actual_total_gb = total_bytes / (1024**3)
 
@@ -1022,7 +1043,12 @@ def get_lm_gpu_memory_ratio(
                         # Use reference context (matching set_per_process_memory_fraction)
                         ref_context_gb = MODEL_VRAM.get("cuda_context", 0.5)
                         allocator_budget_gb = max(0.5, simulated_gb - ref_context_gb)
-                        reserved_gb = torch.cuda.memory_reserved() / (1024**3)
+                        reserved_bytes = (
+                            torch.cuda.memory_reserved()
+                            if device_index is None
+                            else torch.cuda.memory_reserved(device_index)
+                        )
+                        reserved_gb = reserved_bytes / (1024**3)
                         free_gb = max(0, allocator_budget_gb - reserved_gb)
                         actual_total_gb = simulated_gb
                 except (ValueError, TypeError):
@@ -1031,8 +1057,8 @@ def get_lm_gpu_memory_ratio(
             # The ratio is relative to total GPU memory (nano-vllm convention),
             # but we compute it so that the LM only claims what's actually free
             # minus a safety margin for DiT inference activations.
-            # Reserve at least 1.5 GB for DiT inference activations
-            dit_reserve_gb = 1.5
+            # Reserve at least 1.5 GB for DiT inference activations unless dedicated GPU.
+            dit_reserve_gb = 1.5 if reserve_for_dit else 0.0
             usable_for_lm = max(0, free_gb - dit_reserve_gb - VRAM_SAFETY_MARGIN_GB)
 
             # Cap to what the LM actually needs
@@ -1048,7 +1074,12 @@ def get_lm_gpu_memory_ratio(
             # grow across reloads and inflate the ratio -> KV cache. The live-tensor
             # view matches allocate_kv_cache (model_runner.py), so re-init no longer
             # inflates the KV cache and the LM gets its design-sized budget.
-            current_usage_gb = torch.cuda.memory_allocated() / (1024**3)
+            allocated_bytes = (
+                torch.cuda.memory_allocated()
+                if device_index is None
+                else torch.cuda.memory_allocated(device_index)
+            )
+            current_usage_gb = allocated_bytes / (1024**3)
             desired_total_usage = current_usage_gb + usable_for_lm
             ratio = desired_total_usage / actual_total_gb
 
@@ -1467,9 +1498,12 @@ GPU_TIER_LABELS = {
 GPU_TIER_CHOICES = list(GPU_TIER_LABELS.items())  # [(value, label), ...]
 
 
-def get_gpu_device_name() -> str:
+def get_gpu_device_name(device_index: int = 0) -> str:
     """
     Get the GPU device name string.
+
+    Args:
+        device_index: CUDA device index to inspect (default: 0).
 
     Returns:
         Human-readable GPU name, e.g. "NVIDIA GeForce RTX 4060 Ti",
@@ -1479,7 +1513,9 @@ def get_gpu_device_name() -> str:
         import torch
 
         if torch.cuda.is_available():
-            return torch.cuda.get_device_name(0)
+            count = torch.cuda.device_count()
+            idx = device_index if (isinstance(count, int) and 0 <= device_index < count) else 0
+            return torch.cuda.get_device_name(idx)
         elif hasattr(torch, "xpu") and torch.xpu.is_available():
             props = torch.xpu.get_device_properties(0)
             return getattr(props, "name", "Intel XPU")
@@ -1586,3 +1622,68 @@ def set_global_gpu_config(config: GPUConfig):
     """Set the global GPU configuration."""
     global _global_gpu_config
     _global_gpu_config = config
+
+
+def get_split_gpu_config(dit_device: str, lm_device: str) -> GPUConfig:
+    """Compute a GPUConfig for split-GPU setups (DiT and 5Hz LM on separate GPUs).
+
+    Args:
+        dit_device: Device string for DiT/VAE/Text Encoder (e.g. ``"cuda:0"``).
+        lm_device: Device string for 5Hz LM (e.g. ``"cuda:1"``).
+
+    Returns:
+        GPUConfig combining the DiT GPU budget and dedicated LM GPU budget.
+    """
+    from acestep.cuda_device_utils import get_cuda_device_index
+
+    dit_idx = get_cuda_device_index(dit_device)
+    lm_idx = get_cuda_device_index(lm_device)
+    dit_mem_gb = get_gpu_memory_gb(dit_idx)
+    lm_mem_gb = get_gpu_memory_gb(lm_idx)
+    combined_gb = dit_mem_gb + lm_mem_gb
+
+    available_lm_models: List[str] = []
+    lm_memory_gb: Dict[str, float] = {}
+    if lm_mem_gb >= 3.0:
+        available_lm_models.append("acestep-5Hz-lm-0.6B")
+        lm_memory_gb["0.6B"] = 3
+    if lm_mem_gb >= 6.0:
+        available_lm_models.append("acestep-5Hz-lm-1.7B")
+        lm_memory_gb["1.7B"] = 8
+    if lm_mem_gb >= 10.5:
+        available_lm_models.append("acestep-5Hz-lm-4B")
+        lm_memory_gb["4B"] = 12
+
+    if dit_mem_gb >= 24.0 and lm_mem_gb >= 10.5:
+        tier = "unlimited"
+    elif dit_mem_gb >= 11.5 and lm_mem_gb >= 8.0 and combined_gb >= 20.0:
+        tier = "tier6b"
+    else:
+        tier = get_gpu_tier(dit_mem_gb)
+
+    tier_cfg = GPU_TIER_CONFIGS[tier]
+    recommended_lm = tier_cfg.get("recommended_lm_model", "")
+    if recommended_lm not in available_lm_models:
+        recommended_lm = available_lm_models[-1] if available_lm_models else ""
+
+    save_mem = os.environ.get(SAVE_MEMORY_ENV, "").strip().lower() in ("1", "true", "yes")
+    config = GPUConfig(
+        tier=tier,
+        gpu_memory_gb=combined_gb,
+        max_duration_with_lm=tier_cfg["max_duration_with_lm"],
+        max_duration_without_lm=tier_cfg["max_duration_without_lm"],
+        max_batch_size_with_lm=tier_cfg["max_batch_size_with_lm"],
+        max_batch_size_without_lm=tier_cfg["max_batch_size_without_lm"],
+        init_lm_default=bool(available_lm_models),
+        available_lm_models=available_lm_models,
+        recommended_lm_model=recommended_lm,
+        lm_backend_restriction=tier_cfg.get("lm_backend_restriction", "all"),
+        recommended_backend=tier_cfg.get("recommended_backend", "vllm"),
+        offload_to_cpu_default=tier_cfg.get("offload_to_cpu_default", False),
+        offload_dit_to_cpu_default=tier_cfg.get("offload_dit_to_cpu_default", False),
+        quantization_default=tier_cfg.get("quantization_default", False),
+        compile_model_default=tier_cfg.get("compile_model_default", True),
+        lm_memory_gb=lm_memory_gb,
+        save_memory_mode=save_mem,
+    )
+    return _apply_lm_backend_compatibility_overrides(config, device_index=lm_idx)

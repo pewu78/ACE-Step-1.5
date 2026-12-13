@@ -44,6 +44,8 @@
     "device_info": "Em qual hardware executar. 'auto' seleciona o melhor disponível (recomendado). 'cuda' = GPU NVIDIA, 'mps' = Apple Silicon, 'xpu' = GPU Intel, 'cpu' = muito lento, último recurso.",
     "lm_model_path_label": "Caminho do Modelo LM 5Hz",
     "lm_model_path_info": "O modelo de linguagem que alimenta o modo Think, metadados CoT, aprimoramento de legendas e geração de código semântico. Necessário para o modo Think. LMs maiores produzem melhores resultados, mas precisam de mais VRAM.",
+    "lm_device_label": "Dispositivo do LM 5Hz",
+    "lm_device_info": "Qual dispositivo executa o LM 5Hz. 'Same as DiT' usa o dispositivo principal; escolha outra GPU (ex: 'cuda:1') para dividir DiT e LM entre duas GPUs.",
     "backend_label": "Backend do LM 5Hz",
     "backend_info": "Motor para o LM 5Hz. vLLM = inferência significativamente mais rápida, recomendado para GPUs NVIDIA com ≥8GB de VRAM. PyTorch (pt) = mais lento, mas funciona em todo hardware (CPU, MPS, XPU). Use pt se o vLLM não instalar ou se estiver em hardware não-NVIDIA.",
     "init_llm_label": "Inicializar LM 5Hz",

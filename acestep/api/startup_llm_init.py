@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from typing import Any, Callable
 
+from acestep.cuda_device_utils import are_split_cuda_devices
 from acestep.gpu_config import (
     get_recommended_lm_model,
     is_lm_model_supported,
@@ -89,6 +90,7 @@ def initialize_llm_at_startup(
             device=lm_device,
             offload_to_cpu=lm_offload,
             dtype=None,
+            dedicated_gpu=are_split_cuda_devices(device, lm_device),
         )
         if llm_ok:
             app.state._llm_initialized = True

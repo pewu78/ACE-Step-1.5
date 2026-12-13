@@ -16,6 +16,7 @@ from acestep.constants import DEFAULT_DIT_INSTRUCTION
 from acestep.core.generation.handler.repaint_waveform_splice import (
     apply_repaint_waveform_splice,
 )
+from acestep.cuda_device_utils import get_cuda_device_index, is_cuda_device
 from acestep.gpu_config import (
     DIT_INFERENCE_VRAM_PER_BATCH,
     VRAM_SAFETY_MARGIN_GB,
@@ -126,7 +127,7 @@ class GenerateMusicMixin:
             An error payload dict when VRAM is insufficient, or None when the
             check passes or no CUDA device is present (CPU/MPS/XPU fall through).
         """
-        if not torch.cuda.is_available():
+        if not torch.cuda.is_available() or not is_cuda_device(getattr(self, "device", "cuda")):
             return None
 
         if getattr(self, "offload_to_cpu", False):
@@ -153,7 +154,9 @@ class GenerateMusicMixin:
         duration_factor = max(1.0, duration_s / 60.0)
         needed_gb = per_batch_gb * actual_batch_size * duration_factor + VRAM_SAFETY_MARGIN_GB
 
-        free_gb = get_effective_free_vram_gb()
+        free_gb = get_effective_free_vram_gb(
+            get_cuda_device_index(getattr(self, "device", "cuda"))
+        )
         logger.info(
             "[generate_music] VRAM pre-flight: {:.2f} GB free, ~{:.2f} GB needed "
             "(batch={}, duration={:.0f}s, mode={}).",
@@ -398,7 +401,12 @@ class GenerateMusicMixin:
             )
             if torch.cuda.is_available():
                 gc.collect()
-                torch.cuda.empty_cache()
+                cuda_idx = get_cuda_device_index(getattr(self, "device", "cuda"))
+                if cuda_idx != 0:
+                    with torch.cuda.device(cuda_idx):
+                        torch.cuda.empty_cache()
+                else:
+                    torch.cuda.empty_cache()
                 skip_preflight = os.environ.get(
                     "ACESTEP_SKIP_VRAM_PREFLIGHT", "",
                 ).lower() in ("1", "true", "yes")

@@ -6,6 +6,10 @@ from typing import Optional
 import torch
 from loguru import logger
 
+from acestep.cuda_device_utils import (
+    get_cuda_device_index as _cuda_device_index,
+    is_cuda_device as _is_cuda_device,
+)
 from acestep.gpu_config import (
     cuda_supports_bfloat16,
     get_dit_type_from_path,
@@ -13,33 +17,6 @@ from acestep.gpu_config import (
     get_global_gpu_config,
     is_rocm_available,
 )
-
-
-def _is_cuda_device(device: object) -> bool:
-    """Return whether a device identifier refers to any CUDA device."""
-    if device is None:
-        return False
-    try:
-        return torch.device(str(device)).type == "cuda"
-    except (TypeError, RuntimeError, ValueError):
-        return isinstance(device, str) and device.split(":", 1)[0] == "cuda"
-
-def _cuda_device_index(device: object) -> int:
-    """Return the CUDA device index implied by a device identifier."""
-    if isinstance(device, torch.device):
-        return 0 if device.index is None else device.index
-    try:
-        parsed = torch.device(str(device))
-        if parsed.type == "cuda":
-            return 0 if parsed.index is None else parsed.index
-    except (TypeError, RuntimeError, ValueError):
-        pass
-    if isinstance(device, str) and device.startswith("cuda:"):
-        try:
-            return int(device.split(":", 1)[1])
-        except ValueError:
-            return 0
-    return 0
 
 
 class MemoryUtilsMixin:
