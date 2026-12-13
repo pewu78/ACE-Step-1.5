@@ -19,6 +19,39 @@
     </a>
 </p>
 
+## 🔀 Fork Changes: Multi-GPU Split Mode (DiT + 5Hz LM)
+
+This fork extends upstream `ACE-Step/ACE-Step-1.5` with **dual-GPU inference splitting**, allowing you to run the **DiT + VAE + text encoder** on one CUDA GPU and the **5Hz LM** on a second CUDA GPU. On dual-card systems, this unlocks higher-tier configurations (such as `tier6b` with the 4B LM, batch size up to 8, 480s duration, no CPU offload, and no INT8 quantization) without needing a single 24 GB+ GPU.
+
+### What's Changed
+- **Dual-GPU DiT / 5Hz LM split** via `.env` (`ACESTEP_DEVICE`, `ACESTEP_LM_DEVICE`), CLI (`--device`, `--lm_device`), Gradio UI device dropdowns, and the REST API server.
+- **Automatic split-GPU tiering**: detects combined VRAM across both CUDA GPUs (`tier6b` when DiT GPU ≥ 11.5 GB, LM GPU ≥ 8 GB, combined ≥ 20 GB; `unlimited` when combined ≥ 28 GB and DiT ≥ 16 GB) and allocates the full dedicated LM GPU memory budget without reserving space for DiT.
+- **Indexed CUDA (`cuda:<N>`) support** across DiT handlers, `llm_inference`, and bundled `nano-vllm` (`device_id`, thread-safe `torch.cuda.device` scoping, and adaptive low-headroom warmup).
+- **Mixed-architecture NVIDIA compatibility**: probes `bfloat16`, legacy GPU support, and `flash_attn` kernels independently per GPU, falling back cleanly to fused PyTorch SDPA + eager mode only on the card that needs it (e.g., Ada `cuda:0` + Ampere `cuda:1`).
+- **Default behavior preserved**: single-GPU, CPU, MPS, and XPU setups continue to behave identically when `ACESTEP_LM_DEVICE` / `--lm_device` is unset (`same`).
+
+### Quick Usage (Dual-GPU)
+
+**Option 1 — `.env` configuration (recommended for `start_gradio_ui.bat` / `start_gradio_ui.sh`):**
+```bash
+ACESTEP_DEVICE=cuda:0
+ACESTEP_LM_DEVICE=cuda:1
+ACESTEP_LM_MODEL_PATH=acestep-5Hz-lm-4B
+```
+
+**Option 2 — CLI:**
+```bash
+uv run acestep --device cuda:0 --lm_device cuda:1 --lm_model_path acestep-5Hz-lm-4B
+```
+
+In the **Gradio Web UI**, the DiT Device and LM Device dropdowns also list every detected CUDA GPU along with its name and VRAM.
+
+### Notes & Limitations
+- **No cross-GPU tensor sharding:** DiT + VAE + text encoder must fit on the DiT GPU, and the chosen 5Hz LM must fit on the LM GPU (`acestep-5Hz-lm-4B` needs ≥ 10.5 GB on the LM GPU; smaller pairs such as 2×8 GB can still split DiT + `0.6B`/`1.7B` LM).
+- **GPU ordering:** PyTorch orders GPUs by `FASTEST_FIRST` by default rather than `nvidia-smi` PCI bus order; check the startup log or UI dropdown names to verify `cuda:0` vs `cuda:1`.
+- **Installation:** `uv sync` / `uv run` picks up the patched local `nano-vllm` automatically via `pyproject.toml`. Plain `pip` users should install it in editable mode: `pip install -e acestep/third_parts/nano-vllm`.
+- **Scope:** Applies to CUDA inference (Gradio UI, CLI, REST API); training pipelines are unchanged.
+
 ## 📰 News
 
 > 🎵 **Want a faster & more stable experience? Try [acemusic.ai](https://acemusic.ai) — 100% free!**
@@ -27,6 +60,7 @@
 
 ## Table of Contents
 
+- [🔀 Fork Changes: Multi-GPU Split Mode](#-fork-changes-multi-gpu-split-mode-dit--5hz-lm)
 - [📰 News](#-news)
 - [✨ Features](#-features)
 - [⚡ Quick Start](#-quick-start)
